@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
-
-import msgspec
+from dataclasses import dataclass
 
 from sglang.srt.environ import envs
 
@@ -15,7 +14,8 @@ EXTERNAL_REFRESH = (
 )
 
 
-class WarmRestartHandles(msgspec.Struct):
+@dataclass
+class WarmRestartHandles:
     server_args: object
     init_tokenizer_manager_fn: object
     run_scheduler_process_fn: object

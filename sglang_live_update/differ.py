@@ -13,6 +13,7 @@ from collections import defaultdict
 from functools import lru_cache
 
 import msgspec
+
 from sglang_live_update.source_tree import import_bindings, strip_docstrings
 
 _KERNELS = {"triton.jit", "cute.kernel", "cute.jit", "flydsl.kernel", "flydsl.jit"}
@@ -113,7 +114,20 @@ def _field(node):
         return node.attr
 
 
-def _lazy_fields(functions, roots):
+def _unchanged_calls(before, after):
+    # Stop at the first changed statement. Even an identical call below it
+    # can now receive different arguments through a local variable.
+    for a, b in zip(before.body, after.body):
+        if ast.dump(a) != ast.dump(b):
+            break
+        if isinstance(a, (ast.Assign, ast.AnnAssign, ast.Expr)) and isinstance(
+            a.value, ast.Call
+        ):
+            yield a.value
+            yield b.value
+
+
+def _lazy_fields(functions, roots, unchanged):
     """Inspect direct same-class calls reachable from edited methods only."""
     pending, seen = list(roots), set()
     while pending:
@@ -124,7 +138,8 @@ def _lazy_fields(functions, roots):
         seen.add(name)
         for n in ast.walk(functions[name]):
             if isinstance(n, ast.Call) and (method := _field(n.func)):
-                pending.append(f"{owner}.{method}")
+                if n not in unchanged:
+                    pending.append(f"{owner}.{method}")
             if not isinstance(n, ast.If):
                 continue
             match n.test:
@@ -357,10 +372,19 @@ def diff_source(old_src: str | None, new_src: str | None) -> FileDiff:
             imports.update(local)
         (changed if prior else added).append(name)
     if changed and not issues:
+        unchanged = set()
+        if (
+            len(changed) == 1
+            and "." in changed[0]
+            and not (added or removed or imports or constants or defaults or kernels)
+        ):
+            name = changed[0]
+            unchanged.update(_unchanged_calls(old[name][0], new[name][0]))
         for defs in old, new:
             functions = {k: seq[0] for k, seq in defs.items() if len(seq) == 1}
             issues.extend(
-                ("LU_DERIVED_STATE", k) for k in _lazy_fields(functions, changed)
+                ("LU_DERIVED_STATE", k)
+                for k in _lazy_fields(functions, changed, unchanged)
             )
     for item in imports:
         if (

@@ -1,5 +1,7 @@
 # Live Update agent entry point
 
 Read the [editing rules](README.md#editing-rules-for-developers-and-agents)
-before editing. Follow [the trial workflow](README.md#try-one-edit) and
-[weight reuse guidance](README.md#weight-cache) in the same README.
+and [stage defaults](README.md#stage-defaults-for-new-code) before editing.
+Use the [trial workflow](README.md#try-one-edit) for code and
+[configuration updates](README.md#tune-an-idle-engine) separately.
+Check [weight reuse](README.md#weight-cache) before changing a loader.

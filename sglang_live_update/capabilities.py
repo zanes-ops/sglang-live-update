@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import msgspec
+
 from sglang_live_update.contracts import (
     FRAMEWORK_SELF_PREFIXES,
     INITIALIZERS,

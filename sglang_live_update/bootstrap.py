@@ -10,10 +10,10 @@ import tempfile
 from importlib.util import find_spec
 from pathlib import Path
 
+from sglang.srt.environ import envs
+
 from sglang_live_update import recorder
 from sglang_live_update.source_tree import SourceTree
-
-from sglang.srt.environ import envs
 
 _ROOT = "SGLANG_LIVE_UPDATE_PKG_ROOT"
 _RECORDS = "SGLANG_LIVE_UPDATE_RECORD_DIR"

@@ -1,15 +1,15 @@
 """Exercise the ordinary Python call path with the development package installed."""
 
 import runpy
+from pathlib import Path
 
 import pytest
-from sglang_live_update import recorder
-from sglang_live_update.plan import plan
-from sglang_live_update.source_tree import SourceTree
-
 from sglang.srt.environ import envs
 from sglang.srt.live_update.lifecycle import RUNNER, Level, ProcessRole, Stage
 from sglang.srt.live_update.plan import FileChange
+from sglang_live_update import recorder
+from sglang_live_update.plan import plan
+from sglang_live_update.source_tree import SourceTree
 
 HELPER = "srt/layers/long_context.py"
 SOURCE = "def attention(x): return x + 1\n"
@@ -62,7 +62,12 @@ def test_unexecuted_helper_inherits_forward_and_weight_dependencies(warm_engine)
 
     def classify():
         return plan(
-            [change], [evidence], tree, allow_live_runtime=True, backend_certified=True
+            [change],
+            [evidence],
+            tree,
+            infer_dormant=True,
+            allow_live_runtime=True,
+            backend_certified=True,
         )
 
     result = classify()
@@ -76,3 +81,30 @@ def test_unexecuted_helper_inherits_forward_and_weight_dependencies(warm_engine)
 """
     tree.write({RUNNER: MODEL + loader})
     assert classify().level == Level.WARM_RESTART
+
+
+def test_repeated_graph_calls_do_not_hide_nested_resource_use(warm_engine):
+    tree, _ = warm_engine
+    fn = runpy.run_path(str(Path(tree.root) / HELPER))["attention"]
+    with recorder.capture_scope(Stage.GRAPHS):
+        assert fn(1) == 2
+        assert fn(2) == 3
+        with recorder.capture_scope(Stage.BACKENDS):
+            assert fn(3) == 4
+    stages = recorder.snapshot().functions[HELPER + "::attention"]
+    assert {Stage.GRAPHS, Stage.BACKENDS} <= stages.keys()
+    assert recorder._STATE.tool_id is None
+
+
+def test_explicit_graph_observation_with_a_pending_local_probe(warm_engine):
+    tree, _ = warm_engine
+    fn = runpy.run_path(str(Path(tree.root) / HELPER))["attention"]
+    code = fn.__code__
+    journal = recorder.watch_edits([(code, code)])
+    assert recorder._STATE.tool_id is not None
+    with recorder.capture_scope(Stage.GRAPHS):
+        assert fn(41) == 42
+    assert recorder._STATE.tool_id is None
+    assert Stage.GRAPHS in recorder.snapshot().functions[HELPER + "::attention"]
+    recorder.watch_edits(journal, restore=True)
+    assert HELPER + "::attention" not in recorder.snapshot().functions

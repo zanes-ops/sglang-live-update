@@ -6,10 +6,10 @@ from fnmatch import fnmatchcase
 from functools import cache, lru_cache
 from importlib.util import resolve_name
 
+from sglang.srt.live_update.lifecycle import RESOURCE_OWNERS, STAGE_MARKERS, Stage
+
 from sglang_live_update.differ import _functions
 from sglang_live_update.source_tree import SourceTree, _module, import_bindings
-
-from sglang.srt.live_update.lifecycle import RESOURCE_OWNERS, STAGE_MARKERS, Stage
 
 
 def _module_name(path):

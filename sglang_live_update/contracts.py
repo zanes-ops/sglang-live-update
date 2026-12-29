@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from sglang.srt.live_update.lifecycle import STAGE_LEVEL, Level
+from pathlib import Path
+
+from sglang.srt.live_update.lifecycle import STAGE_LEVEL, Level, Stage
 
 FRAMEWORK_SELF_PREFIXES = ("srt/live_update/",)
 STARTUP_ONLY_PREFIXES = (
@@ -27,6 +29,27 @@ MULTIMODAL_POOL_PREFIXES = (
 DEVELOPMENT_PREFIXES = ("test/", "benchmark/")
 
 FORWARD_BOUNDARY_PREFIXES = ("srt/", "kernels/")
+
+
+# Paths are relative to python/sglang. A trailing slash denotes a directory.
+STAGE_DEFAULTS = {
+    "srt/layers/sampler.py": Stage.SERVE,
+    "srt/managers/schedule_policy.py": Stage.SERVE,
+    "srt/models/": Stage.FWD,
+    "srt/layers/attention/": Stage.FWD,
+    "srt/layers/moe/": Stage.FWD,
+    "kernels/ops/": Stage.FWD,
+}
+
+
+def default_stage(path: str) -> Stage | None:
+    if path in STAGE_DEFAULTS:
+        return STAGE_DEFAULTS[path]
+    for parent in Path(path).parents:
+        if stage := STAGE_DEFAULTS.get(parent.as_posix() + "/"):
+            return stage
+    return None
+
 
 INITIALIZERS = frozenset(
     {

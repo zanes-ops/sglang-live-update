@@ -13,10 +13,10 @@ from pathlib import Path
 from types import FunctionType
 
 import msgspec
+from sglang.srt.live_update.kernels import KernelBuild as KernelBuild
+
 from sglang_live_update import differ, swap
 from sglang_live_update.source_tree import SourceTree, _module
-
-from sglang.srt.live_update.kernels import KernelBuild
 
 
 class KernelAdapter(ABC):
@@ -92,7 +92,7 @@ def _chain(wrapper):
 
 
 def _triton_objects():
-    from sglang_live_update.stages import sglang_objects
+    from sglang.srt.live_update.stages import sglang_objects
 
     registry = getattr(
         sys.modules.get("triton.runtime.jit"), "_triton_jit_function_registry", {}

@@ -5,10 +5,13 @@ from __future__ import annotations
 import ast
 import inspect
 import sys
+from importlib.util import module_from_spec, spec_from_file_location
 from types import CellType, CodeType, FunctionType, ModuleType
 
 import msgspec
-from sglang_live_update import differ
+
+from sglang_live_update import differ, package_root, recorder
+from sglang_live_update.source_tree import _module
 
 _CO_KIND_MASK = (
     inspect.CO_GENERATOR
@@ -27,13 +30,19 @@ class SwapReport(msgspec.Struct, frozen=True, kw_only=True):
     live: tuple = ()
     writes: tuple = ()
     clears: tuple = ()
+    probes: tuple = ()
 
 
 _MISSING = object()
 
 
 def _assign(owner, attr, value):
-    if value is _MISSING:
+    if owner is sys.modules:
+        if value is _MISSING:
+            del sys.modules[attr]
+        else:
+            sys.modules[attr] = value
+    elif value is _MISSING:
         delattr(owner, attr)
     else:
         setattr(owner, attr, value)
@@ -154,7 +163,7 @@ def _owner(module, name):
     return module, attr
 
 
-def apply(module: ModuleType, old_src: str, new_src: str) -> SwapReport:
+def apply(module: ModuleType, old_src: str, new_src: str, *, bindings=()) -> SwapReport:
     diff = differ.diff_source(old_src, new_src)
     if diff.issues:
         raise Refused(diff.refused)
@@ -209,6 +218,7 @@ def apply(module: ModuleType, old_src: str, new_src: str) -> SwapReport:
             writes.append((fn, "__kwdefaults__", fn.__kwdefaults__, kw))
         if clear:
             clears.append(clear)
+    writes.extend(bindings)
     report = SwapReport(
         functions=diff.symbols,
         live=tuple(live),
@@ -224,6 +234,12 @@ def apply(module: ModuleType, old_src: str, new_src: str) -> SwapReport:
         for clear in clears:
             clear()
         verify_installed(module, report)
+        probes = recorder.watch_edits(
+            (after.get(name) or before[name], after.get(name))
+            for name in (*diff.changed, *diff.added, *diff.removed)
+        )
+        if probes:
+            report = msgspec.structs.replace(report, probes=probes)
     except BaseException:
         _restore(applied, clears)
         raise
@@ -246,11 +262,11 @@ def verify(
 
 def _check(writes):
     for owner, attr, _, value in writes:
-        current = (
-            getattr(owner, attr)
-            if isinstance(owner, FunctionType)
-            else vars(owner).get(attr, _MISSING)
-        )
+        if isinstance(owner, FunctionType):
+            current = getattr(owner, attr)
+        else:
+            bindings = owner if owner is sys.modules else vars(owner)
+            current = bindings.get(attr, _MISSING)
         if current is not value:
             raise Refused(f"Binding drift: {attr}")
 
@@ -262,23 +278,41 @@ def verify_installed(module: ModuleType, report: SwapReport) -> None:
     _check(report.writes)
 
 
-def _restore(writes, clears):
+def _restore(writes, clears, probes=()):
     for owner, attr, old, _ in reversed(writes):
         _assign(owner, attr, old)
     for clear in clears:
         clear()
+    return recorder.watch_edits(probes, restore=True)
 
 
 def rollback(report: SwapReport) -> None:
     _check(report.writes)
-    _restore(report.writes, report.clears)
+    _restore(report.writes, report.clears, report.probes)
+
+
+def _install_helper(path, source):
+    name = _module(path)
+    package, _, attr = name.rpartition(".")
+    parent = sys.modules.get(package)
+    if parent is None or name in sys.modules or attr in vars(parent):
+        raise Refused(f"Unavailable or conflicting package binding: {name}")
+    module = module_from_spec(spec_from_file_location(name, package_root() / path))
+    bindings = ((sys.modules, name, _MISSING, module), (parent, attr, _MISSING, module))
+    return apply(module, "", source, bindings=bindings)
 
 
 def apply_files(paths, old, new, resolve):
     """Install a batch on one process. Leave no partial batch on failure."""
+    paths = set(paths)
+    if paths.difference(old) or paths.difference(new):
+        raise Refused("Incomplete source batch")
     reports = []
     try:
-        for path in sorted(paths):
+        for path in sorted(paths, key=lambda p: (old[p] is not None, p)):
+            if old[path] is None:
+                reports.append((path, _install_helper(path, new[path])))
+                continue
             module = resolve(path)
             if module is None:
                 raise Refused(f"Missing live module: {path}")
@@ -295,9 +329,11 @@ def revert(reports):
         _check(report.writes)
     inverse = []
     for path, report in reversed(reports):
-        _restore(report.writes, report.clears)
+        probes = _restore(report.writes, report.clears, report.probes)
         writes = tuple(
             (owner, attr, new, old) for owner, attr, old, new in reversed(report.writes)
         )
-        inverse.append((path, msgspec.structs.replace(report, writes=writes)))
+        inverse.append(
+            (path, msgspec.structs.replace(report, writes=writes, probes=probes))
+        )
     return inverse

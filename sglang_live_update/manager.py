@@ -11,27 +11,7 @@ import uuid
 from typing import Protocol
 
 import msgspec
-from sglang_live_update import recorder, stages, swap
-from sglang_live_update.capabilities import build_capabilities
-from sglang_live_update.kernels import KernelBuild, validate_kernel_builds
-from sglang_live_update.plan import (
-    FileChange,
-    Level,
-    Plan,
-    evaluate_apply_policy,
-)
-from sglang_live_update.plan import plan as make_plan
-from sglang_live_update.plan import (
-    undo_covered,
-)
-from sglang_live_update.source_tree import (
-    InvalidSourcePathError,
-    SourceRollbackFailedError,
-    StaleTreeError,
-    _module,
-    validate_rel_path,
-)
-
+from sglang.srt.live_update import stages
 from sglang.srt.live_update.lifecycle import ProcessRole
 from sglang.srt.live_update.manager import (
     EngineState,
@@ -42,6 +22,25 @@ from sglang.srt.live_update.manager import (
     PreparedUpdate,
     RankStep,
     RankStepReply,
+)
+
+from sglang_live_update import config_update, recorder, swap
+from sglang_live_update.capabilities import build_capabilities
+from sglang_live_update.kernels import KernelBuild, validate_kernel_builds
+from sglang_live_update.plan import (
+    FileChange,
+    Level,
+    Plan,
+    evaluate_apply_policy,
+    undo_covered,
+)
+from sglang_live_update.plan import plan as make_plan
+from sglang_live_update.source_tree import (
+    InvalidSourcePathError,
+    SourceRollbackFailedError,
+    StaleTreeError,
+    _module,
+    validate_rel_path,
 )
 
 
@@ -232,14 +231,26 @@ class RankUpdater:
 
     def _retire_graphs(self, tx, epoch):
         sc = self._scheduler
-        if tx.plan.invalidate_graph_archive:
+        plan = tx.plan
+        if plan.invalidate_graph_archive:
             sc.invalidate_cuda_graph_archive()
+        reuse = (
+            not plan.rebuild_backends
+            and not plan.kernel_families
+            and bool(plan.functions)
+            and bool(plan.semantic_files)
+            and all(p.startswith("srt/models/") for p in plan.semantic_files)
+            and all(
+                f.function.endswith(".forward") and recorder.Stage.GRAPHS in f.stages
+                for f in plan.functions
+            )
+        )
         if not epoch:
-            sc.release_cuda_graphs()
+            sc.release_cuda_graphs(reuse=reuse)
         elif tx.reversing:
             sc.release_cuda_graphs(evict_stash=False)
         else:
-            sc.stash_cuda_graphs(epoch, tx.signature)
+            sc.stash_cuda_graphs(epoch, tx.signature, reuse=reuse)
 
     def _check_scheduler(self, tx):
         if self.raw:
@@ -329,7 +340,13 @@ class RankUpdater:
             RankStep.SWAP_AND_FLUSH,
             RankStep.UNDO,
         ):
-            stages.rebuild(self._scheduler, tx.plan.rerun, tx.signature, self.resets)
+            stages.rebuild(
+                self._scheduler,
+                tx.plan.rerun,
+                tx.signature,
+                self.resets,
+                capture_scope=recorder.capture_scope,
+            )
             tx.phase = step
             return self._verified(tx)
         raise RuntimeError(f"Unexpected {step} after {tx.phase}")
@@ -344,6 +361,7 @@ class RankUpdater:
         kernel_builds=(),
         stash_epoch="",
         min_free_bytes=0,
+        prefill_chunk=None,
     ):
         try:
             if step == RankStep.SNAPSHOT:
@@ -353,6 +371,8 @@ class RankUpdater:
             tx = self._tx
             if (tx and tx.id != tx_id) or (not tx and step != RankStep.ABORT):
                 raise RuntimeError("Stale rank transaction")
+            if step == RankStep.FINALIZE and prefill_chunk is not None:
+                config_update.apply_chunk(self._scheduler, prefill_chunk)
             if step in (RankStep.ABORT, RankStep.FINALIZE):
                 self._finish(tx, step == RankStep.ABORT, min_free_bytes, stash_epoch)
                 return self._reply(tx_id, step)
@@ -417,6 +437,7 @@ class _Change(msgspec.Struct):
     detok_attempted: bool = False
     detok_uncertain: bool = False
     baseline_loaded: dict = {}
+    config: config_update.ConfigUpdate | None = None
 
 
 class _Failure(RuntimeError):
@@ -817,6 +838,7 @@ class LiveUpdateManager:
             reload_weights=reload,
             invalidate_graph_archive=True,
             deadline_s=deadline_s,
+            config=change.config if change else None,
         )
         self.seconds["restart"] = time.monotonic() - start
         self.updates = 0
@@ -992,14 +1014,29 @@ class LiveUpdateManager:
                 if change.undo_id and change.http_swaps:
                     self._undo_http(change)
                 action = "restart"
+            elif change.config:
+                change.finalizing = True
+                self._step(
+                    change,
+                    RankStep.FINALIZE,
+                    end,
+                    prefill_chunk=change.config.values["chunked_prefill_size"],
+                )
+                action = "keep"
             elif u.plan.level == Level.SWAP_ONLY:
                 self._finalize(change, end)
                 action = "noop"
             else:
                 action = self._run_live(change, votes, end)
+            if change.config:
+                change.config.publish(self.host.tm)
+                self.host.active_config = change.config
         except Exception as exc:  # noqa: BLE001
             self._recover(change, exc)
-        self._record(change)
+        if change.config:
+            self.pending = None
+        else:
+            self._record(change)
         return action
 
     def _record(self, change: _Change):
@@ -1118,6 +1155,7 @@ class LiveUpdateManager:
         force,
         start,
         deadline_s,
+        config,
     ):
         end = start + (
             deadline_s or (_RESTART_S if phase == Phase.RESTART else _DEFAULT_S)
@@ -1125,6 +1163,8 @@ class LiveUpdateManager:
         if self.tree.active_digest() != self.digest or base and base != self.digest:
             raise _Failure("stale_base_digest")
         if self.is_unhealthy:
+            if config is not None:
+                raise _Failure("unhealthy", self.error)
             return self._repair(phase, files, target, tx_id, force, end)
         if phase == Phase.CAPABILITIES:
             return self._capabilities(end)
@@ -1134,6 +1174,13 @@ class LiveUpdateManager:
         if not change:
             return {"tx_id": tx_id}
         self.current = change.prepared
+        if config is not None:
+            try:
+                change.config = config_update.prepare(
+                    self.host, config, restart=phase == Phase.RESTART
+                )
+            except (ValueError, TypeError, AssertionError) as exc:
+                raise _Failure("bad_request", str(exc)) from exc
         if not change.undo_id:
             can_restart = phase in (Phase.CHECK, Phase.RESTART) or fallback
             decision = evaluate_apply_policy(self.current.plan, can_restart)
@@ -1151,17 +1198,28 @@ class LiveUpdateManager:
             if phase == Phase.CHECK:
                 return {}
             # A repeated payload must not retire the last real graph or undo slot.
-            if phase != Phase.RESTART and not change.new:
+            if phase != Phase.RESTART and not change.new and not change.config:
                 raise _Failure(
                     "no_changes", "No source changes. Undo history unchanged."
                 )
             change.restart = phase == Phase.RESTART or decision.action == "restart"
+            if change.config:
+                self.current = msgspec.structs.replace(
+                    self.current,
+                    plan=Plan(
+                        level=Level.WARM_RESTART if change.restart else Level.RUNTIME,
+                        worker_restart=change.restart,
+                        fallback_level=Level.WARM_RESTART if change.restart else None,
+                        invalidate_graph_archive=change.restart,
+                        live_eligible=not change.restart,
+                    ),
+                )
         if deadline_s is None:
             if change.restart:
                 end = start + _RESTART_S
             elif self.current.plan.level == Level.MODEL_FORWARD:
                 end = start + _CAPTURE_S
-        if not (change.restart or change.undo_id or tx_id):
+        if not (change.restart or change.undo_id or tx_id or change.config):
             self._compile(change, end)
             self.current = change.prepared
         _remaining(end)
@@ -1181,6 +1239,7 @@ class LiveUpdateManager:
         force_reload_weights=False,
         allow_fallback=False,
         capability_epoch="",
+        config=None,
     ):
         start = time.monotonic()
         if phase == Phase.STATUS:
@@ -1190,6 +1249,7 @@ class LiveUpdateManager:
                 or target_digest
                 or force_reload_weights
                 or allow_fallback is not False
+                or config is not None
             ):
                 return LiveUpdateReply(
                     success=False, error_code="bad_request", tree_digest=self.digest
@@ -1220,6 +1280,18 @@ class LiveUpdateManager:
                 files is not None or phase not in (Phase.COMMIT, Phase.ROLLBACK)
             ):
                 raise _Failure("bad_request", "Unexpected transaction payload")
+            if config is not None and (
+                phase not in (Phase.RESTART, Phase.COMMIT)
+                or not base_digest
+                or tx_id
+                or files is not None
+                or target_digest
+                or force_reload_weights
+            ):
+                raise _Failure(
+                    "bad_request",
+                    "Config requires a standalone commit or restart with base_digest",
+                )
             restart_flags = target_digest or force_reload_weights
             if (restart_flags and phase != Phase.RESTART) or (
                 target_digest and files is not None
@@ -1241,6 +1313,7 @@ class LiveUpdateManager:
                 force_reload_weights,
                 start,
                 deadline_s,
+                config,
             )
         except _Failure as exc:
             code, message = exc.code, str(exc)
@@ -1341,6 +1414,7 @@ def handle_scheduler_live_update_step(updater, recv_req, tp_rank=0, all_gather=N
             msgspec.convert(recv_req.kernel_builds_payload, type=list[KernelBuild]),
             recv_req.stash_epoch,
             recv_req.min_free_bytes,
+            recv_req.prefill_chunk,
         )
         wire = msgspec.to_builtins(result)
     except Exception as exc:  # noqa: BLE001
@@ -1385,6 +1459,7 @@ def decode_rank_step_replies(wire_outputs):
 
 
 def format_live_update_reply(reply):
+
     fields = msgspec.to_builtins(reply)
     if p := fields["plan"]:
         fields.update(

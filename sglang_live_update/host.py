@@ -10,6 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import msgspec
+from sglang.srt.environ import envs
+from sglang.srt.live_update.manager import LiveUpdateReqOutput
+
 from sglang_live_update import recorder
 from sglang_live_update.kernels import TritonKernelAdapter
 from sglang_live_update.manager import (
@@ -25,9 +28,6 @@ from sglang_live_update.warm_restart import (
     WarmRestartCoordinator,
     WarmRestartHandles,
 )
-
-from sglang.srt.environ import envs
-from sglang.srt.live_update.manager import LiveUpdateReqOutput
 
 
 def _strip_root_path(scope: dict) -> str:
@@ -126,6 +126,7 @@ class HttpWorkerSupervisor:
         self.daemon_generation = 0
         self.disk_source = None
         self.scheduler_settings = {}
+        self.active_config = None
         self.deadline = None
         self.waiters = {}
 
@@ -322,7 +323,7 @@ class HttpWorkerSupervisor:
             raise RuntimeError(f"Invalid live worker evidence: {evidence.errors}")
         return records
 
-    async def _warm(self):
+    async def _warm(self, config=None):
         from sglang.srt.managers.io_struct import GenerateReqInput, SetInternalStateReq
         from sglang.srt.managers.load_snapshot import PushedToRanks
 
@@ -331,13 +332,16 @@ class HttpWorkerSupervisor:
                 sent.num_dp_ranks
             )
 
-        if self.scheduler_settings:
-            settings = self.scheduler_settings.copy()
+        settings = self.scheduler_settings.copy()
+        if settings:
             accepted = await self.tm.set_internal_state(
                 SetInternalStateReq(server_args=settings)
             )
             if not accepted or not all(accepted):
                 raise RuntimeError("Replacement rejected scheduler settings")
+        if config:
+            settings.update(config.values)
+        if settings:
             states = await self.tm.get_internal_state()
             if not states or any(
                 not settings.items() <= state.items() for state in states
@@ -354,10 +358,13 @@ class HttpWorkerSupervisor:
                     pass
             finally:
                 self.tm.rid_to_state.pop(req.rid, None)
-            if not (await self.tm.flush_cache()).success:
+            # The synchronous scheduler may retire the last request one step after its reply.
+            if not (
+                await self.tm.flush_cache(timeout_s=self.deadline - time.monotonic())
+            ).success:
                 raise RuntimeError("Worker warmup flush failed")
 
-    def warm_restart(self, *, deadline_s, **kwargs):
+    def warm_restart(self, *, deadline_s, config=None, **kwargs):
         from copy import deepcopy
 
         from sglang.srt.arg_groups.overrides import (
@@ -370,11 +377,12 @@ class HttpWorkerSupervisor:
 
         def ready():
             self.expected_processes()
-            self._on_loop(self._warm(), self.deadline - time.monotonic())
+            self._on_loop(self._warm(effective), self.deadline - time.monotonic())
             self.check_workers(self.deadline - time.monotonic())
 
         self.handles.weight_version = version
-        self.handles.server_args = self.tm.server_args
+        effective = config or self.active_config
+        self.handles.server_args = effective.args if effective else self.tm.server_args
         updates = {}
         if self.disk_source is not None:
             path, fmt = self.disk_source
@@ -385,9 +393,9 @@ class HttpWorkerSupervisor:
             )
             self.handles.disk_source = (path, fmt, version)
         if updates or version != resolution_result(
-            self.tm.server_args, "weight_version"
+            self.handles.server_args, "weight_version"
         ):
-            args = deepcopy(self.tm.server_args)
+            args = deepcopy(self.handles.server_args)
             declare_resolution(
                 args, "live_update.restart", weight_version=version, **updates
             )
@@ -470,7 +478,7 @@ def _supervisor(
         raise ValueError("Live updates cannot use persistent CUDA graph archives")
     recorder.bind_process(ProcessRole.HTTP)
     wc_mode = get_model().weight_cache_mode
-    wc_transport = get_model().weight_cache_transport
+    wc_transport = getattr(get_model(), "weight_cache_transport", "auto")
     use_wc = wc_mode in ("daemon", "client")
     weights_read_only = (not use_wc) or (wc_transport == "vmm_fd")
     handles = WarmRestartHandles(

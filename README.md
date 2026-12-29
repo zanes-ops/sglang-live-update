@@ -5,27 +5,26 @@ For a forward or kernel change, keep the workers and rebuild the affected graphs
 Live Update applies edits from your checkout to an isolated server copy.
 
 Use an idle, private server with one trusted writer. **The admin key permits code execution.**
-Developers and coding agents should read the [editing rules](#editing-rules-for-developers-and-agents) first.
+Before editing, read the [editing rules](#editing-rules-for-developers-and-agents)
+and [stage defaults](#stage-defaults-for-new-code).
 
-## Package boundary
+## Installation and ownership
 
-Install this tool from the same checkout as SGLang. The engine exports the
-[stage markers and resource contract](../../python/sglang/srt/live_update/lifecycle.py)
-and the control messages. The optional package runs inside the existing HTTP,
-scheduler and detokenizer processes. It adds no inference RPC or forward wrapper.
+Use an SGLang checkout with **Live Update API 2** and Python 3.12 or newer.
+Install this package separately in the same environment as SGLang. For example,
+run `python -m pip install -e /path/to/sglang-live-update` for a development copy,
+or install the supplied wheel. Only enable this feature on a private server.
 
-During startup, warmup and explicit recapture, Python monitoring records calls
-under their lifecycle stages. The planner follows direct calls, local methods
-and imports in loaded Python modules to find branches warmup missed.
-A function plan reports observed rank stages and any additional
-`inferred_stages` separately. A shared helper used in forward and weight loading
-requires a worker restart. Weight refresh remains an explicit choice.
-
-Static discovery cannot resolve arbitrary dynamic dispatch. The existing
-graph-file fallback still applies, and a loaded helper without evidence can
-still be classified as Runtime. Probe the edited branch and restart its owner
-when the available evidence is insufficient. Restart the development server
-after changing this package or the core lifecycle contract.
+- SGLang defines the lifecycle, resource requirements and wire messages. Its
+  scheduler owns admission, cache resets, graph lifetime and model validation.
+- This package owns observation, source comparison, planning, transactions,
+  kernel adapters and the command line. It runs inside the existing processes.
+- An ordinary `sglang serve` or `python -m sglang.launch_server` needs no
+  development wheel. To opt in, use `sglang-dev launch` or the existing server
+  switch `--enable-live-update`. Keep the development package outside the SGLang checkout.
+- The composition requires matching interfaces. Upstream renames of lifecycle
+  methods should fail the core stage-marker tests. Run the wheel tests against
+  the paired checkout when changing a resource or the control protocol.
 
 ## What can I reuse?
 
@@ -37,7 +36,7 @@ The engine checks the diff and observed execution stages. Before applying its pl
 | Swap only | Publish source for a later import or a non-executable edit | Running code and resources |
 | Runtime | Swap functions and flush managed caches as needed | Processes, weights and CUDA graphs |
 | Model Forward | Replace forward or kernel code, rebuild affected backends and recapture graphs | Processes and compatible weights |
-| Warm restart | Run `sglang_trial restart` to rebuild workers | HTTP, TokenizerManager and any compatible weight snapshot |
+| Warm restart | Run `sglang-dev restart` to rebuild workers | HTTP, TokenizerManager and any compatible weight snapshot |
 | Full restart | Start a new server from the checkout and initialize a fresh client | Only compatible external resources |
 
 [Weight refresh](#weight-cache) is a separate choice. A live plan cannot guarantee cold-start equivalence.
@@ -45,25 +44,23 @@ The engine checks the diff and observed execution stages. Before applying its pl
 ## Try one edit
 
 Use Python 3.12+, an NVIDIA GPU and an installed SGLang development environment.
-Set `MODEL` to a local text checkpoint. Run from the repository root on one node
+Set `MODEL` to a local text checkpoint. Run from the **SGLang Git checkout** on one node
 without speculation, LoRA or persistent graph archives. Tensor parallelism is supported.
 
 ```bash
-python3 -m pip install -e tools/live_update
 export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 export SGLANG_ADMIN_API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 export LU_STATE="$(mktemp -d)"
-python3 -m sglang.launch_server --model-path "${MODEL:?Set MODEL first}" \
-    --enable-live-update --host 127.0.0.1 --port "${SGLANG_PORT:-30000}" &
+sglang-dev launch --model-path "${MODEL:?Set MODEL first}" \
+    --host 127.0.0.1 --port "${SGLANG_PORT:-30000}" &
 server_pid=$!
 ```
 
-Once ready, initialize the [client](../../examples/live_update/iterate.py) **before editing**.
+Once ready, initialize the [client](sglang_live_update/client.py) **before editing**.
 Keep the same shell. Each server needs a fresh private `LU_STATE` outside the repo for its snapshot.
 
 ```bash
-sglang_trial() { python3 examples/live_update/iterate.py "$@"; }
-sglang_trial init
+sglang-dev init
 sglang_sample() {
     curl -fsS "http://127.0.0.1:${SGLANG_PORT:-30000}/generate" \
         -H 'Content-Type: application/json' \
@@ -80,16 +77,16 @@ In `python/sglang/srt/managers/tokenizer_manager.py`, add the second line to
 +        meta_info["live_update_probe"] = True
 ```
 
-1. Run `sglang_trial check`. Expect `Runtime` targeting HTTP. Run `sglang_trial apply`.
+1. Run `sglang-dev check`. Expect `Runtime` targeting HTTP. Run `sglang-dev apply`.
 2. Run `sglang_sample` twice. Expect `meta_info.live_update_probe` and unchanged token IDs.
-3. Run `sglang_trial undo` and repeat the request. The marker should disappear.
+3. Run `sglang-dev undo` and repeat the request. The marker should disappear.
    Remove the probe line from the checkout. Stop the server with `kill "$server_pid"`.
 
 ## Editing rules for developers and agents
 
 1. **Submit the whole change.** Start with the clearest implementation and include affected callers.
    Plain helpers and trailing optional arguments with immutable defaults often work directly.
-   Review the files from `sglang_trial check`. Leave unrelated import cleanup for later.
+   Review the files from `sglang-dev check`. Leave unrelated import cleanup for later.
 2. **Reuse existing names.** If a new import of `cdiv` is blocked and the file already uses
    `import sglang.srt.utils.common as common`, try `common.cdiv(tokens, page_size)`.
    Consider a local absolute import only when import timing and side effects can stay equivalent.
@@ -109,17 +106,94 @@ and cannot reverse arbitrary writes. Changing `cache.setdefault(key, 2)` to use 
 old keys at 2. Undo can leave new keys at 3. Invalidate both sets or restart the owner.
 If the client reports no changes, stop. Undo could revert an earlier trial.
 
+## Stage defaults for new code
+
+Choose a directory that matches **when the engine uses the code**. Warmup can
+miss existing functions on branches it never runs. The same lookup applies to
+existing functions, new helpers and functions in new files.
+
+1. Use the function's recorded stages if available.
+2. Look up an exact file in [`STAGE_DEFAULTS`](sglang_live_update/contracts.py).
+3. Walk up to the nearest mapped directory.
+
+Add entries to the development package in an editable installation **before starting the server**. Rebuild and reinstall if using a wheel.
+Paths are relative to `python/sglang/`. End directory keys with `/`. Restart the
+server to change the mapping. Keep initialization and persistent state outside
+directories you designate for request-only work.
+
+```python
+# In contracts.py, after STAGE_DEFAULTS, for an existing team package
+STAGE_DEFAULTS["srt/team_tools/"] = Stage.FWD
+STAGE_DEFAULTS["srt/team_tools/metrics.py"] = Stage.SERVE
+```
+
+For example, extract a normalization helper into `srt/models/_trial_helpers.py`
+and import it with `from sglang.srt.models._trial_helpers import _trial_norm`
+in the caller. Submit both files together. Place the new file in a package
+already loaded by the affected processes. Use plain functions, absolute
+imports and available dependencies. Keep top-level initialization out of the
+helper. If a new package would be required, use a function in the existing
+file when that preserves the behavior.
+Run `sglang-dev check` and confirm both files and the expected update level.
+Then apply, exercise the changed path, undo and verify the original result.
+
+`FWD` requests graph recapture. `SERVE` normally allows Runtime. Existing graph,
+startup and binding checks still apply. New packages, new backend classes,
+import-time registration and unmapped new modules may require a restart.
+A directory rule cannot refresh weights or reset persistent state.
+
+In the check API, `inferred_stage` is a default and `stages` holds observations.
+Each process watches an unobserved installed function until its first Python
+entry or removal. This can inform the **next** edit. CUDA Graph replay may
+skip the Python call, and one call cannot establish every possible use.
+
+## Inspecting a dormant branch
+
+The planner uses recorded stages and the documented defaults during normal
+development. The optional Python analysis API accepts
+`plan(changes, records, source_tree=tree, infer_dormant=True, ...)` to follow
+calls in loaded modules for a separate review. This analysis can be expensive.
+Treat `inferred_stages` as possible uses. It does not change the default HTTP
+planner or replace a cold-start check.
+
+Warmup uses CPython monitoring at the engine's lifecycle entry points. Global
+events stop after warmup and after each explicit rebuild. During an isolated
+graph recapture, repeated calls within the same graph stage only need one
+observation. A nested resource stage re-enables observation.
+
+## Tune an idle engine
+
+Use the same initialized client with a synchronized checkout. Send configuration and
+source edits separately. For example, start with a 512-token chunk and 16-token pages.
+
+```bash
+sglang-dev apply --config '{"chunked_prefill_size":256}'
+sglang-dev restart --config '{"context_length":8192,"mem_fraction_static":0.33}'
+```
+
+- `apply` accepts only a positive, page-aligned chunk size within the current worker's
+  fixed allocation. It clears prefix caches and preserves the previous code undo slot.
+- `restart` rebuilds workers from the launch inputs and accumulated settings. The six
+  allowed keys are `disable_overlap_schedule`, `chunked_prefill_size`,
+  `context_length`, `mem_fraction_static`, `page_size` and `mamba_ssm_dtype`.
+  Other keys are rejected. A worker restart retires the code undo slot.
+  Use it to grow past the current chunk allocation. Compatible cached weights stay resident.
+- Read effective values in `/server_info` under `internal_states`. Top-level flags describe
+  startup. Send the previous values to undo tuning. Restart the entire service to reset
+  the session. Use the native `/set_internal_state` for `max_running_requests_cap`.
+
 ## Weight Cache
 
 Use `--weight-cache-mode off` (default) for a simple trial, `daemon` to reuse weights across
 worker restarts, or `client` to attach to an external daemon. Never mutate shared weights in place.
 If fresh loading could change tensors, packing or scales, request new weights. For an embedded
-daemon run `sglang_trial restart --reload-weights`. For an external daemon stop attached engines,
+daemon run `sglang-dev restart --reload-weights`. For an external daemon stop attached engines,
 refresh the producer and reconnect. Honor a full restart if required.
 
 
-## CPU checks
+## Running the development tests
 
-From the repository root, with the development dependencies installed, run
-`PYTHONPATH=python:tools/live_update python3 -m pytest -q test/registered/unit/live_update tools/live_update/tests`.
-The core contract tests also run with the development package absent.
+Install the SGLang test dependencies and the paired development wheel. Run
+`python -m pytest -q tests` from this project. Run the independent contract
+tests under `test/registered/unit/live_update` from the SGLang checkout first,
+in an environment without the optional wheel.

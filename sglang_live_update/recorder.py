@@ -15,11 +15,11 @@ from pathlib import Path
 from types import CodeType, FrameType
 
 import msgspec
-
 from sglang.srt.environ import envs
 from sglang.srt.live_update.lifecycle import (
     FORWARD_MARKER,
     RESOURCE_OWNERS,
+    RUNNER,
     STAGE_MARKERS,
     ProcessRole,
     Stage,
@@ -66,6 +66,9 @@ class _RecorderState:
         self.role: ProcessRole | None = None
         self.tool_id: int | None = None
         # Local monitoring is per object, even for equal code after a swap.
+        self.armed = True
+        self.pending: dict[str, CodeType] = {}
+        self.local_hits: dict[str, Stage] = {}
         self.marker_codes: dict[int, CodeType] = {}
         self.frames: dict[FrameType, contextvars.Token] = {}
         self.active: list[Stage] = []
@@ -102,6 +105,9 @@ class _RecorderState:
                 asyncio.get_running_loop()
             except RuntimeError:
                 stack = tuple(self.active)
+        if not self.startup and self.active and stage != Stage.GRAPHS:
+            # A nested backend or constructor can reuse code already seen in capture.
+            sys.monitoring.restart_events()
         self.active.append(stage)
         return _SCOPES.set((*stack, stage))
 
@@ -143,11 +149,17 @@ class _RecorderState:
         key = self._key(code)
         if not key:
             return sys.monitoring.DISABLE
-        # DISABLE is interpreter-wide. The same helper can run under different
-        # scopes concurrently, so keep package starts enabled until teardown.
         with self.lock:
             if self.tool_id is None:
                 return
+            if self.pending.get(key) is code:
+                self.unwatch(key)
+                if not self.startup and not self.active:
+                    self.local_hits[key] = self._serving_stage()
+                    self.epoch += 1
+                    if not self.pending:
+                        self.monitor(False)
+                    return
             if stage := self._marker(code):
                 if id(code) not in self.marker_codes:
                     sys.monitoring.set_local_events(
@@ -156,8 +168,17 @@ class _RecorderState:
                     self.marker_codes[id(code)] = code
                 self.frames[sys._getframe(1)] = self.enter(stage)
             hits = self.functions.setdefault(key, {})
-            for stage in self._stages():
-                hits.setdefault(stage, ())
+            for current in self._stages():
+                hits.setdefault(current, ())
+            # Only deduplicate while the idle engine is rebuilding graphs. Keep
+            # lifecycle markers and concurrent startup paths observable.
+            if (
+                not self.startup
+                and stage is None
+                and self.active
+                and all(s == Stage.GRAPHS for s in self.active)
+            ):
+                return sys.monitoring.DISABLE
 
     def on_return(self, code, offset, value):
         with self.lock:
@@ -171,11 +192,27 @@ class _RecorderState:
                 if token := self.frames.pop(sys._getframe(1), None):
                     self.leave(token, complete=False)
 
-    def monitor(self, enable: bool) -> None:
+    def _serving_stage(self):
+        frame = sys._getframe(1)
+        while frame:
+            code = frame.f_code
+            if (
+                code.co_qualname == "ModelRunner.forward"
+                and code.co_filename == self.root + RUNNER
+            ):
+                return Stage.FWD
+            frame = frame.f_back
+        return Stage.SERVE
+
+    def unwatch(self, key):
+        if (code := self.pending.pop(key, None)) is not None:
+            sys.monitoring.set_local_events(self.tool_id, code, 0)
+
+    def monitor(self, enable: bool, *, local=False) -> None:
         mon = sys.monitoring
         events = mon.events
         if self.tool_id is None:
-            if not enable:
+            if not (enable or local):
                 return
             for tid in (3, 4, 2):
                 try:
@@ -190,13 +227,19 @@ class _RecorderState:
             mon.register_callback(tid, events.PY_START, self.on_start)
             mon.register_callback(tid, events.PY_RETURN, self.on_return)
             mon.register_callback(tid, events.PY_UNWIND, self.on_unwind)
-            mon.set_events(tid, events.PY_START | events.PY_UNWIND)
-        elif not enable:
+        if local:
+            return
+        if enable:
+            mon.set_events(self.tool_id, events.PY_START | events.PY_UNWIND)
+            mon.restart_events()
+        else:
             tid = self.tool_id
             mon.set_events(tid, 0)
             for code in self.marker_codes.values():
                 mon.set_local_events(tid, code, 0)
             self.marker_codes.clear()
+            if self.pending:
+                return
             for event in (events.PY_START, events.PY_RETURN, events.PY_UNWIND):
                 mon.register_callback(tid, event, None)
             mon.free_tool_id(tid)
@@ -217,6 +260,9 @@ class _RecorderState:
                         loaded.add(path[self.root_len :])
             # Triton invalidates its live registry on swap. Only CUDA JIT
             # consumes an inventory of specializations for precompilation.
+            functions = {k: dict(v) for k, v in self.functions.items()}
+            for key, stage in self.local_hits.items():
+                functions.setdefault(key, {})[stage] = ()
             return StageRecord(
                 role=self.role or ProcessRole.HTTP,
                 pid=os.getpid(),
@@ -229,7 +275,8 @@ class _RecorderState:
                 monitoring_gap=self.gap,
                 coverage_gap=self.gap,
                 resource_epoch=self.epoch,
-                functions={k: dict(v) for k, v in self.functions.items()},
+                functions=functions,
+                local_hits=tuple(sorted(self.local_hits)),
                 loaded_files=tuple(sorted(loaded)),
                 loaded_kernels=tuple(sorted(self.kernels)),
                 weight_manifest_version=self.weight_manifest_version,
@@ -313,9 +360,48 @@ def disarm() -> None:
         with state.lock:
             state.startup = False
             state.gap = True
+            state.armed = False
+            for key in tuple(state.pending):
+                state.unwatch(key)
             if not state.active:
                 state.monitor(False)
             state.flush()
+
+
+def watch_edits(changes, *, restore=False):
+    """Track only installed functions. Save prior subscriptions for one-step undo."""
+    state = _STATE
+    if not state or not state.sealed or not state.armed:
+        return ()
+    previous = []
+    with state.lock:
+        for marker, value in changes:
+            key = state._key(marker)
+            if not key:
+                continue
+            prior = state.pending.get(key) or state.local_hits.get(key)
+            if not restore and (
+                key in state.functions
+                or (value is not None and isinstance(prior, Stage))
+            ):
+                continue
+            # A new helper can acquire graph evidence between swap and undo.
+            if restore and value is None:
+                state.functions.pop(key, None)
+            previous.append((marker, prior))
+            state.unwatch(key)
+            state.local_hits.pop(key, None)
+            if isinstance(value, Stage):
+                state.local_hits[key] = value
+            elif value is not None and key not in state.functions:
+                state.monitor(False, local=True)
+                state.pending[key] = value
+                sys.monitoring.set_local_events(
+                    state.tool_id, value, sys.monitoring.events.PY_START
+                )
+        if not (state.pending or state.active or state.startup):
+            state.monitor(False)
+    return tuple(previous)
 
 
 @contextlib.contextmanager
@@ -325,7 +411,7 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
         yield
         return
     with state.lock:
-        if state.tool_id is None:
+        if not state.active and not state.startup:
             state.monitor(True)
         token = state.enter(stage)
     complete = False

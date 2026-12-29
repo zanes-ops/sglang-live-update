@@ -1,6 +1,13 @@
-"""Live Update for a matching SGLang checkout."""
+"""Development tools for a compatible SGLang lifecycle contract."""
 
+from pathlib import Path
+
+import sglang
 from sglang.srt.live_update.lifecycle import API_VERSION
 
-if API_VERSION != 1:
-    raise RuntimeError("Install tools/live_update from the running SGLang checkout")
+if API_VERSION != 2:
+    raise RuntimeError("sglang-live-update requires SGLang Live Update API version 2")
+
+
+def package_root() -> Path:
+    return Path(sglang.__file__).resolve().parent

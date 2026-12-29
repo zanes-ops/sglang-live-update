@@ -1,6 +1,6 @@
 """Stage-driven, multi-role Live Update planner.
 
-Combines observations with statically reachable functions in loaded modules.
+Prefer observations, then explicit file and directory defaults.
 Snapshot refresh is an independent caller request.
 """
 
@@ -11,21 +11,28 @@ import json
 import sys
 from collections import defaultdict
 from collections.abc import Sequence
-from importlib.util import find_spec
-from pathlib import Path
 
 import msgspec
+from sglang.srt.live_update.lifecycle import STAGE_LEVEL as STAGE_LEVEL
+from sglang.srt.live_update.lifecycle import STAGE_MARKERS, ProcessRole, Stage
+from sglang.srt.live_update.lifecycle import Level as Level
+from sglang.srt.live_update.plan import FileChange as FileChange
+from sglang.srt.live_update.plan import FunctionPlan
+from sglang.srt.live_update.plan import Plan as Plan
+from sglang.srt.live_update.recorder import StageRecord, has_complete_coverage
+
+from sglang_live_update import package_root
 from sglang_live_update.contracts import (
     DEVELOPMENT_PREFIXES,
     FORWARD_STAGES,
     INITIALIZERS,
     STARTUP_STAGES,
+    default_stage,
     is_multimodal_pool_module,
     is_startup_only,
 )
-from sglang_live_update.dependencies import infer_stages
 from sglang_live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagnostic
-from sglang_live_update.differ import _functions, diff_source, parse_source
+from sglang_live_update.differ import diff_source
 from sglang_live_update.kernels import KernelAdapter
 from sglang_live_update.source_tree import (
     InvalidSourcePathError,
@@ -34,11 +41,6 @@ from sglang_live_update.source_tree import (
     _module,
     validate_rel_path,
 )
-
-from sglang.srt.live_update.lifecycle import STAGE_LEVEL as STAGE_LEVEL
-from sglang.srt.live_update.lifecycle import STAGE_MARKERS, Level, ProcessRole, Stage
-from sglang.srt.live_update.plan import FileChange, FunctionPlan, Plan
-from sglang.srt.live_update.recorder import StageRecord, has_complete_coverage
 
 RESTARTS = (Level.WARM_RESTART, Level.FULL_RESTART)
 
@@ -114,6 +116,7 @@ class Evidence:
         self.loaded_by_role = defaultdict(set)
         self.pinned = defaultdict(set)
         self.graph_files = set()
+        self.local_hits = set()
         self.inferred = {}
         roster = {}
         for r in records:
@@ -124,6 +127,8 @@ class Evidence:
             if r.role == ProcessRole.WEIGHT_DAEMON:
                 continue
             self.loaded_by_role[r.role].update(r.loaded_files)
+            if r.is_rank:
+                self.local_hits.update(r.local_hits)
             for name in r.pinned:
                 self.pinned[name].add(r.role)
                 self.loaded_by_role[r.role].add(name.partition("::")[0])
@@ -152,6 +157,8 @@ class Evidence:
                     self.errors.append((r.role, r.rank, "unverified weight daemon"))
 
     def infer(self, tree: SourceTree, role: ProcessRole):
+        from sglang_live_update.dependencies import infer_stages
+
         if role not in self.inferred:
             paths = {p for p in self.loaded_by_role[role] if p.endswith(".py")}
             self.inferred[role] = infer_stages(
@@ -172,7 +179,7 @@ def _import_ready(
         candidates = {rel + ".py", rel + "/__init__.py"}
         # A local import binds at call time. It need not be loaded by HTTP.
         if item.local:
-            package = Path(find_spec("sglang").origin).resolve().parent
+            package = package_root()
             return any((package / p).is_file() for p in candidates)
         for r in records:
             if r.role in target_roles and not candidates.intersection(r.loaded_files):
@@ -201,7 +208,8 @@ class _Planner:
         self.families: set[tuple[str, str]] = set()
         self.role_files: dict[ProcessRole, set[str]] = defaultdict(set)
         self.semantic_files: set[str] = set()
-        self.added_exports = set()
+        self.added_exports = {}
+        self.helpers = {}
         for role, rank, error in evidence.errors:
             self.reject(
                 "LU_PROVENANCE_GAP",
@@ -255,7 +263,6 @@ class _Planner:
 
     def file(self, change: FileChange, *, text_only: bool = False) -> None:
         path = change.path
-        added_file = change.old is None or change.new is None
         loaded_roles = self.e.loaded_roles(path)
 
         if is_startup_only(path):
@@ -268,7 +275,11 @@ class _Planner:
             self._native(change)
             return
 
-        diff = diff_source(change.old, change.new)
+        if path in self.helpers:
+            diff = self.helpers[path]
+            loaded_roles = {ProcessRole.RANK}
+        else:
+            diff = diff_source(change.old, change.new)
         if any(code == "LU_INVALID_SOURCE" for code, _ in diff.issues):
             self.reject("LU_INVALID_SOURCE", path, detail="; ".join(diff.refused))
             return
@@ -276,7 +287,9 @@ class _Planner:
             return
         self.semantic_files.add(path)
         if not loaded_roles:
-            if added_file and not path.startswith(DEVELOPMENT_PREFIXES):
+            if (change.old is None or change.new is None) and not path.startswith(
+                DEVELOPMENT_PREFIXES
+            ):
                 self.reject("LU_FILE_ADDED_DELETED", path)
             return
         owner = (
@@ -299,8 +312,12 @@ class _Planner:
                 self.reject(code, path, name, owner)
             return
         for item in diff.imports:
-            if item.local and (item.module, item.imported_name) in self.added_exports:
-                self.required.add(Level.WARM_RESTART)
+            added = self.added_exports.get((item.module, item.imported_name))
+            if added in self.helpers and path not in self.helpers:
+                for role in loaded_roles:
+                    self.role_files[role].add(added)
+            elif item.local and added:
+                self.reject("LU_IMPORT_NOT_READY", path, item.bound_name)
             elif not _import_ready(item, loaded_roles, self.e.records):
                 self.reject("LU_IMPORT_NOT_READY", path, item.bound_name, owner)
 
@@ -327,50 +344,66 @@ class _Planner:
         if diff.constants and path in self.e.graph_files:
             self.required.add(Level.MODEL_FORWARD)
         for name in (*diff.changed, *diff.added, *diff.removed):
-            self._function(path, name, loaded_roles, owner, added=name in diff.added)
+            self._function(path, name, loaded_roles, owner)
 
-    def _function(self, path, name, roles, owner, *, added):
+    def _function(self, path, name, roles, owner):
         key = f"{path}::{name}"
-        observed = self.e.rank_stages.get(key, {})
-        inferred = set()
-        level = Level.RUNTIME
+        rank = self.e.rank_stages.get(key, {})
+        level, fallback = Level.RUNTIME, None
         if name.rsplit(".", 1)[-1] in INITIALIZERS:
             level = owner
             self.reject("LU_STARTUP_ONLY", path, name, level, "initialization")
-
+        seen = False
+        inferred = set()
         for role in sorted(roles):
             stages = self.e.role_stages[role].get(key, {})
-            if self.tree and not added:
+            seen |= bool(stages)
+            if self.infer_dormant and self.tree and path not in self.helpers:
                 possible = self.e.infer(self.tree, role).get(key, set())
                 if role == ProcessRole.RANK:
-                    inferred = possible.difference(observed)
+                    inferred.update(possible.difference(rank))
                 stages = stages | dict.fromkeys(possible, ())
             if role in self.e.pinned.get(key, ()):
-                code = "LU_PINNED"
+                self.reject("LU_PINNED", path, name, _restart_level(role), role.value)
             elif startup_use(stages):
-                code = "LU_STARTUP_ONLY"
+                self.reject(
+                    "LU_STARTUP_ONLY", path, name, _restart_level(role), role.value
+                )
             else:
                 continue
-            restart = _restart_level(role)
-            self.reject(code, path, name, restart, role.value)
             if level != Level.FULL_RESTART:
-                level = restart
+                level = _restart_level(role)
 
-        rank_stages = observed.keys() | inferred
+        if not seen and level not in RESTARTS:
+            fallback = default_stage(path)
+            if fallback in STARTUP_STAGES:
+                level = Level.WARM_RESTART if fallback == Stage.WEIGHTS else owner
+                self.reject("LU_STARTUP_ONLY", path, name, level, fallback.value)
+
+        # A first request can miss a different branch already in a captured graph.
+        graph_file = path in self.e.graph_files and (
+            not rank or key in self.e.local_hits
+        )
         if level not in RESTARTS and (
-            rank_stages & FORWARD_STAGES
-            or (not observed and path in self.e.graph_files)
+            (rank.keys() | inferred) & FORWARD_STAGES
+            or graph_file
+            or (fallback in FORWARD_STAGES and ProcessRole.RANK in roles)
         ):
-            self.backends |= Stage.BACKENDS in rank_stages
+            self.backends |= (
+                Stage.BACKENDS in rank
+                or Stage.BACKENDS in inferred
+                or fallback == Stage.BACKENDS
+            )
             level = Level.MODEL_FORWARD
             self.required.add(level)
         self.functions.append(
             FunctionPlan(
                 function=key,
-                stages=observed,
-                inferred_stages=tuple(sorted(inferred)),
+                stages=rank,
                 level=level,
                 swappable=level not in RESTARTS,
+                inferred_stage=fallback,
+                inferred_stages=tuple(sorted(inferred)),
             )
         )
 
@@ -387,17 +420,33 @@ class _Planner:
             elif change.old != change.new:
                 valid[path] = change
                 if change.old is None and path.endswith(".py"):
-                    try:
-                        tree = parse_source(change.new)
-                    except (SyntaxError, ValueError, LookupError) as exc:
-                        self.reject("LU_INVALID_SOURCE", path, detail=str(exc))
-                        continue
-                    mod = _module(path)
-                    if mod not in sys.modules and not path.endswith("/__init__.py"):
-                        self.added_exports.update(
-                            (mod, n) for n, _ in _functions(tree) if "." not in n
-                        )
+                    self._new_module(path, change.new)
         return valid
+
+    def _new_module(self, path: str, source: str) -> None:
+        # Diff against an empty namespace so helpers use the ordinary swap checks.
+        diff = diff_source("", source)
+        name = _module(path)
+        if any(code == "LU_INVALID_SOURCE" for code, _ in diff.issues):
+            self.reject("LU_INVALID_SOURCE", path, detail=diff.refused[0])
+        if (
+            name in sys.modules
+            or path.endswith("/__init__.py")
+            or self.e.loaded_roles(path)
+        ):
+            return
+        for fn in diff.added:
+            self.added_exports[name, fn] = path
+        if (
+            diff.added
+            and not diff.issues
+            and not diff.kernel_functions
+            and STAGE_LEVEL.get(default_stage(path))
+            in (Level.MODEL_FORWARD, Level.RUNTIME)
+            and all(part.isidentifier() for part in path[:-3].split("/"))
+        ):
+            self.helpers[path] = diff
+            self.added_exports[name, None] = path
 
     def finish(self) -> Plan:
         graph = Level.MODEL_FORWARD in self.required
@@ -472,11 +521,13 @@ def plan(
     base_digest: str | None = None,
     capability_epoch: str | None = None,
     text_only: bool = False,
+    infer_dormant: bool = False,
 ) -> Plan:
     """Classify a set of file changes against live process StageRecords."""
     flags = backend_certified, allow_live_runtime
     evidence = Evidence(records, expected_processes, *flags)
     planner = _Planner(evidence, kernels, source_tree)
+    planner.infer_dormant = infer_dormant
     if weight_changed:
         planner.reload_weights = True
         planner.invalidate_graph_archive = True
@@ -524,7 +575,7 @@ def undo_covered(
     *,
     restarting=False,
 ) -> bool:
-    """Verify roster, coverage, and that no changed file was newly loaded since commit."""
+    """Only the original owners and processes with journaled bindings can undo."""
     evidence = Evidence(records, roster, True, True)
     if evidence.errors:
         return False
@@ -532,16 +583,9 @@ def undo_covered(
         current = evidence.loaded_roles(path)
         if restarting:
             current.intersection_update({ProcessRole.HTTP})
-        known = (
-            baseline_loaded.get(path, ())
-            if baseline_loaded is not None
-            else {
-                role
-                for role, files in previous_plan.role_files.items()
-                if path in files
-            }
-        )
-        if current.difference(known):
+        if baseline_loaded is not None:
+            current.difference_update(baseline_loaded.get(path, ()))
+        if any(path not in previous_plan.role_files.get(role, ()) for role in current):
             return False
     if restarting:
         # Restart drops worker frames but must leave suspended HTTP requests intact.
