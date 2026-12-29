@@ -7,6 +7,7 @@ import pytest
 from sglang.srt.environ import envs
 from sglang.srt.live_update.lifecycle import RUNNER, Level, ProcessRole, Stage
 from sglang.srt.live_update.plan import FileChange
+
 from sglang_live_update import recorder
 from sglang_live_update.plan import plan
 from sglang_live_update.source_tree import SourceTree

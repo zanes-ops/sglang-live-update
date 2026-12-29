@@ -5,9 +5,8 @@ import inspect
 import types
 
 import pytest
-from sglang.srt.live_update import stages
 
-from sglang_live_update import recorder, swap
+from sglang_live_update import recorder, stages, swap
 from sglang_live_update.capabilities import capabilities
 from sglang_live_update.plan import FileChange, Level, plan, undo_covered
 from sglang_live_update.recorder import ProcessRole as Role

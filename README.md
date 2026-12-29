@@ -10,15 +10,20 @@ and [stage defaults](#stage-defaults-for-new-code).
 
 ## Installation and ownership
 
-Use an SGLang checkout with **Live Update API 2** and Python 3.12 or newer.
+Use an SGLang checkout with **Live Update API 3** and Python 3.12 or newer.
 Install this package separately in the same environment as SGLang. For example,
 run `python -m pip install -e /path/to/sglang-live-update` for a development copy,
 or install the supplied wheel. Only enable this feature on a private server.
 
-- SGLang defines the lifecycle, resource requirements and wire messages. Its
-  scheduler owns admission, cache resets, graph lifetime and model validation.
-- This package owns observation, source comparison, planning, transactions,
-  kernel adapters and the command line. It runs inside the existing processes.
+- SGLang defines the lifecycle, resource requirements, wire messages and
+  scheduler interfaces. The engine exposes the hooks for graph capture,
+  worker replacement and collective communication.
+- This package runs in the existing processes. It owns observation, source
+  comparison, planning, transactions, kernel adapters and the command line.
+  The worker adapter, state checks and reversible AllReduce registrations
+  live in `worker.py`, `stages.py` and `all_reduce.py` in this package.
+- Use the API 3 checkout with the 0.3.0 wheel. Earlier checkouts import
+  resource adapters from the engine. Upgrade both parts together.
 - An ordinary `sglang serve` or `python -m sglang.launch_server` needs no
   development wheel. To opt in, use `sglang-dev launch` or the existing server
   switch `--enable-live-update`. Keep the development package outside the SGLang checkout.

@@ -22,7 +22,8 @@ def test_communicator_class_is_opt_in(monkeypatch, published, enabled, v2, expec
         custom_all_reduce as dispatch,
     )
     from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as impl
-    from sglang.srt.live_update.all_reduce import LiveUpdateAllReduce
+
+    from sglang_live_update.all_reduce import LiveUpdateAllReduce
 
     def fetch():
         assert published and v2
@@ -186,7 +187,7 @@ def test_launch_registers_kernel_adapters():
 
 
 def test_worker_rebuilds_graphs_before_prewarming(monkeypatch):
-    from sglang.srt.live_update.worker import SchedulerAdapter
+    from sglang_live_update.worker import SchedulerAdapter
 
     events = []
     scheduler = NS(

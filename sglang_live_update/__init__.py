@@ -5,8 +5,8 @@ from pathlib import Path
 import sglang
 from sglang.srt.live_update.lifecycle import API_VERSION
 
-if API_VERSION != 2:
-    raise RuntimeError("sglang-live-update requires SGLang Live Update API version 2")
+if API_VERSION != 3:
+    raise RuntimeError("sglang-live-update requires SGLang Live Update API version 3")
 
 
 def package_root() -> Path:

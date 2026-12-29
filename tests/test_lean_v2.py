@@ -7,13 +7,13 @@ import sys
 import types
 
 import pytest
-from sglang.srt.live_update import stages
 
 from sglang_live_update import (
     differ,
     package_root,
     plan,
     recorder,
+    stages,
     swap,
 )
 from sglang_live_update.kernels import TritonKernelAdapter

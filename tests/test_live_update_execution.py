@@ -8,11 +8,10 @@ from types import ModuleType, SimpleNamespace
 import msgspec
 import pytest
 import torch
-from sglang.srt.live_update import stages
 from sglang.srt.managers.io_struct import parse_live_update_http_json
 
 from sglang_live_update import cuda_jit_adapter as cuda
-from sglang_live_update import package_root, recorder, swap
+from sglang_live_update import package_root, recorder, stages, swap
 from sglang_live_update.host import Admission, LiveUpdateMiddleware
 from sglang_live_update.kernels import KernelBuild, TritonKernelAdapter
 from sglang_live_update.manager import (
@@ -812,7 +811,7 @@ def test_cached_plans_and_geometry_reset_across_generations(monkeypatch):
 
 
 def test_repeated_recapture_without_spare_replaces_backend_once(monkeypatch):
-    from sglang.srt.live_update import worker
+    from sglang_live_update import worker
 
     runner = SimpleNamespace(
         attn_backend=object(), eager_runner=None, decode_cuda_graph_runner=None
@@ -852,7 +851,7 @@ def test_metadata_capture_receives_key_and_reset_recovers(monkeypatch):
     glue.disabled = True
     glue.reset()
     assert glue.disabled
-    from sglang.srt.live_update.worker import _reset_glue
+    from sglang_live_update.worker import _reset_glue
 
     _reset_glue(SimpleNamespace(_metadata_glue=glue))
     assert not glue.disabled
@@ -885,7 +884,7 @@ def test_peer_pointer_rows_and_managers_recycle(monkeypatch):
     monkeypatch.setattr(ar, "VmmGraphInputManager", Handle)
     monkeypatch.setattr(ar, "_MAX_GRAPH_INPUTS", 8)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    from sglang.srt.live_update.all_reduce import LiveUpdateAllReduce
+    from sglang_live_update.all_reduce import LiveUpdateAllReduce
 
     monkeypatch.setattr(ar, "can_use_custom_all_reduce_v2", lambda **_: False)
     comm = LiveUpdateAllReduce(group=None, device=torch.device("cpu"))
@@ -927,7 +926,7 @@ def test_peer_pointer_rows_and_managers_recycle(monkeypatch):
 
 @pytest.mark.parametrize("slot", [None, 0])
 def test_stash_round_trip_keeps_stream_pool_buffers_and_pins(monkeypatch, slot):
-    from sglang.srt.live_update import worker
+    from sglang_live_update import worker
 
     events = []
     old_pool = object()
@@ -1012,8 +1011,9 @@ def test_stash_round_trip_keeps_stream_pool_buffers_and_pins(monkeypatch, slot):
 
 def test_stash_vote_and_serving_headroom_include_real_reserves(monkeypatch):
     from sglang.srt.environ import envs
-    from sglang.srt.live_update import worker
     from sglang.srt.mem_cache import host_memory
+
+    from sglang_live_update import worker
 
     mib = 1 << 20
     runner = SimpleNamespace(

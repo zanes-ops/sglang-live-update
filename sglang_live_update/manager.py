@@ -11,7 +11,6 @@ import uuid
 from typing import Protocol
 
 import msgspec
-from sglang.srt.live_update import stages
 from sglang.srt.live_update.lifecycle import ProcessRole
 from sglang.srt.live_update.manager import (
     EngineState,
@@ -24,7 +23,7 @@ from sglang.srt.live_update.manager import (
     RankStepReply,
 )
 
-from sglang_live_update import config_update, recorder, swap
+from sglang_live_update import config_update, recorder, stages, swap
 from sglang_live_update.capabilities import build_capabilities
 from sglang_live_update.kernels import KernelBuild, validate_kernel_builds
 from sglang_live_update.plan import (

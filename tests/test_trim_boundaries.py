@@ -5,8 +5,37 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as ar
-from sglang.srt.live_update.worker import SchedulerAdapter
 from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
+
+from sglang_live_update.worker import SchedulerAdapter
+
+
+def test_scope_resets_on_failure(monkeypatch):
+    from sglang.srt.model_executor.runner_utils import pool
+
+    monkeypatch.setattr(pool, "is_cuda", lambda: True)
+    model = object()
+    runner = NS(model_runner=model)
+    scheduler = NS(tp_worker=NS(model_runner=model))
+
+    def steps():
+        return pool.graph_warmup_steps(runner, ready=True)
+
+    def fail():
+        assert steps() == 1
+        with pool.recapture_scope(object()):
+            assert steps() == 2
+        assert steps() == 1
+        monkeypatch.setattr(pool, "is_cuda", lambda: False)
+        assert steps() == 2
+        monkeypatch.setattr(pool, "is_cuda", lambda: True)
+        raise ValueError("capture failed")
+
+    scheduler.init_all_cuda_graphs = fail
+    assert steps() == 2
+    with pytest.raises(ValueError, match="capture failed"):
+        SchedulerAdapter(scheduler).init_all_cuda_graphs()
+    assert steps() == 2
 
 
 def msg(step):
@@ -85,7 +114,7 @@ def comm(monkeypatch):
     monkeypatch.setattr(ar, "VmmGraphInputManager", Handle)
     monkeypatch.setattr(ar, "_MAX_GRAPH_INPUTS", 8)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    from sglang.srt.live_update.all_reduce import LiveUpdateAllReduce
+    from sglang_live_update.all_reduce import LiveUpdateAllReduce
 
     monkeypatch.setattr(ar, "can_use_custom_all_reduce_v2", lambda **_: False)
     c = LiveUpdateAllReduce(group=None, device=torch.device("cpu"))
